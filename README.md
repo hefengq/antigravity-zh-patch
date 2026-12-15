@@ -39,8 +39,8 @@ python src\apply_patch.py --apply
 如果安装时客户端正在运行，切回窗口按 `Ctrl + R` 即可刷新出中文界面；新会话中文标题需重启客户端后生效。
 
 ### 2. 开启更新后自动恢复（可选）
-- **计划任务 / 登录自检**：双击运行 **`开启自动恢复.bat`**（或执行 `python src\apply_patch.py --enable-auto-heal`）。关闭可执行 `python src\apply_patch.py --disable-auto-heal`。
-- **自定义启动脚本调用**：也可在启动 `Antigravity.exe` 前调用：
+- **文件事件监听自启**：双击运行 **`开启自动恢复.bat`**（或执行 `python src\apply_patch.py --enable-auto-heal`）。开启后会写入当前用户登录自启项，并在后台启动一个基于 Windows `ReadDirectoryChangesW` 文件系统事件通知的监听进程——平时进程处于内核阻塞休眠状态（不做定时轮询、无磁盘查询），仅在客户端更新改写 `app.asar` 或 `language_server.exe` 时被系统唤醒并自动重新写入补丁。关闭可执行 `python src\apply_patch.py --disable-auto-heal`。
+- **自定义启动脚本调用**：也可不使用后台监听，改为在启动 `Antigravity.exe` 前调用一次单次检查：
   ```powershell
   python "path\to\src\apply_patch.py" --auto-heal --quiet
   ```

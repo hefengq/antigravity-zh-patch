@@ -32,6 +32,9 @@ LOGS_DIR = os.path.join(PROJECT_ROOT, "logs")
 TEMPLATE_PATH = os.path.join(PROJECT_ROOT, "src", "preload_template.js")
 STATE_FILE = os.path.join(LOGS_DIR, "patch_state.json")
 LOG_FILE = os.path.join(LOGS_DIR, "patch.log")
+PAUSED_FILE = os.path.join(LOGS_DIR, "auto_heal_paused.flag")
+STOP_WATCH_FILE = os.path.join(LOGS_DIR, "stop_watch.flag")
+WATCH_LOCK_PORT = 47923
 
 SIGNATURE_START = "/* --- ANTIGRAVITY CHINESE LOCALIZATION START --- */"
 SIGNATURE_END = "/* --- ANTIGRAVITY CHINESE LOCALIZATION END --- */"
@@ -162,6 +165,8 @@ def patch_menu_js(content: str) -> str:
         'Cut': '剪切',
         'Copy': '复制',
         'Paste': '粘贴',
+        'Paste and Match Style': '粘贴并匹配样式',
+        'Delete': '删除',
         'Select All': '全选',
         'Minimize': '最小化',
         'Maximize': '最大化',
@@ -251,6 +256,17 @@ def patch_tray_js(content: str) -> str:
             f"        if (insertTranslations[options.label]) options.label = insertTranslations[options.label];\n"
             f"    }}\n"
             f"    /* --- TRAY TRANSLATION END --- */"
+        ),
+        content,
+        count=1,
+    )
+    content = re.sub(
+        r"function\s+formatRunningAgentsLabel\s*\(([^)]*)\)\s*\{[\s\S]*?\n\}",
+        lambda m: (
+            f"function formatRunningAgentsLabel({m.group(1)}) {{\n"
+            f"    const c = {m.group(1).strip()};\n"
+            f"    return c > 0 ? `${{c}} 个智能体运行中` : '无运行中的智能体';\n"
+            f"}}"
         ),
         content,
         count=1,
@@ -568,41 +584,309 @@ def restore_official(install_dir: str, quiet: bool = False) -> bool:
             os.remove(STATE_FILE)
         except OSError:
             pass
+    try:
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        with open(PAUSED_FILE, "w", encoding="utf-8") as pf:
+            pf.write(datetime.datetime.now().isoformat())
+    except OSError:
+        pass
     return True
 
 
+def clear_paused_flag():
+    if os.path.isfile(PAUSED_FILE):
+        try:
+            os.remove(PAUSED_FILE)
+        except OSError:
+            pass
+
+
+def run_auto_heal_once(asar_path: str, ls_path: str, brand_mode: str = "english", quiet: bool = True) -> bool:
+    if os.path.isfile(PAUSED_FILE):
+        return False
+    if not os.path.isfile(asar_path) or not os.path.isfile(ls_path):
+        return False
+    if is_fast_state_valid(asar_path, ls_path):
+        return False
+    asar_ok = is_asar_patched(asar_path)
+    ls_ok = is_ls_patched(ls_path)
+    if asar_ok and ls_ok:
+        save_patch_state(asar_path, ls_path)
+        return False
+    log_msg("[自动恢复] 检测到客户端更新或补丁缺失，正在重新写入补丁...", quiet=quiet)
+    if not asar_ok:
+        patch_asar(asar_path, brand_mode=brand_mode, quiet=quiet)
+    if not ls_ok:
+        patch_language_server(ls_path, quiet=quiet)
+    save_patch_state(asar_path, ls_path)
+    return True
+
+
+def send_stop_to_watcher() -> bool:
+    import socket
+
+    stopped = False
+    try:
+        with socket.create_connection(("127.0.0.1", WATCH_LOCK_PORT), timeout=0.5) as c:
+            c.sendall(b"STOP")
+            stopped = True
+    except OSError:
+        pass
+    # 兼容旧版文件标志退出
+    try:
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        with open(STOP_WATCH_FILE, "w", encoding="utf-8") as sf:
+            sf.write(datetime.datetime.now().isoformat())
+    except OSError:
+        pass
+    return stopped
+
+
+def is_watcher_running() -> bool:
+    import socket
+
+    try:
+        with socket.create_connection(("127.0.0.1", WATCH_LOCK_PORT), timeout=0.3) as c:
+            c.sendall(b"PING")
+            resp = c.recv(16)
+            return resp == b"PONG"
+    except OSError:
+        return False
+
+
+def _parse_file_notify_paths(buf_bytes: bytes, nbytes: int) -> list:
+    paths = []
+    offset = 0
+    while offset + 12 <= nbytes:
+        next_entry, _action, name_len = struct.unpack_from("<III", buf_bytes, offset)
+        start = offset + 12
+        end = start + name_len
+        if end <= nbytes:
+            rel_path = buf_bytes[start:end].decode("utf-16-le", errors="ignore")
+            paths.append(rel_path)
+        if next_entry == 0:
+            break
+        offset += next_entry
+    return paths
+
+
+def watch_and_auto_heal(asar_path: str, ls_path: str, brand_mode: str = "english", quiet: bool = True):
+    """基于 Win32 ReadDirectoryChangesW 内核目录事件阻塞唤醒，平时零轮询、零磁盘查询"""
+    import ctypes
+    from ctypes import wintypes
+    import socket
+    import threading
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", WATCH_LOCK_PORT))
+        sock.listen(2)
+    except OSError:
+        return
+
+    def control_loop():
+        while True:
+            try:
+                conn, _ = sock.accept()
+                with conn:
+                    conn.settimeout(0.5)
+                    cmd = conn.recv(16)
+                    if cmd.startswith(b"STOP"):
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                        os._exit(0)
+                    elif cmd.startswith(b"PING"):
+                        conn.sendall(b"PONG")
+            except Exception:
+                pass
+
+    threading.Thread(target=control_loop, daemon=True).start()
+
+    # 启动时先做一次即时状态检查
+    try:
+        run_auto_heal_once(asar_path, ls_path, brand_mode=brand_mode, quiet=quiet)
+    except Exception:
+        pass
+
+    install_dir = os.path.dirname(os.path.dirname(os.path.abspath(asar_path)))
+    watch_root = os.path.dirname(install_dir)
+    app_folder_prefix = os.path.basename(install_dir).lower() + "\\"
+    if not os.path.isdir(watch_root):
+        watch_root = install_dir
+        app_folder_prefix = ""
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    CreateFileW = kernel32.CreateFileW
+    CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    CreateFileW.restype = wintypes.HANDLE
+
+    ReadDirectoryChangesW = kernel32.ReadDirectoryChangesW
+    ReadDirectoryChangesW.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, wintypes.BOOL,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID, wintypes.LPVOID,
+    ]
+    ReadDirectoryChangesW.restype = wintypes.BOOL
+    CloseHandle = kernel32.CloseHandle
+    CloseHandle.argtypes = [wintypes.HANDLE]
+
+    FILE_LIST_DIRECTORY = 0x0001
+    FILE_SHARE_ALL = 0x0001 | 0x0002 | 0x0004
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    NOTIFY_FILTER = 0x0001 | 0x0002 | 0x0008 | 0x0010  # FILE_NAME | DIR_NAME | SIZE | LAST_WRITE
+    INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+    buf = ctypes.create_string_buffer(65536)
+    bytes_returned = wintypes.DWORD(0)
+
+    while True:
+        h_dir = CreateFileW(
+            watch_root,
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_ALL,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        if not h_dir or h_dir == INVALID_HANDLE_VALUE:
+            time.sleep(10.0)
+            continue
+
+        try:
+            while True:
+                # 在此阻塞挂起，直到内核推送目录变更事件（平时 0% CPU、0 次轮询）
+                ok = ReadDirectoryChangesW(
+                    h_dir,
+                    buf,
+                    len(buf),
+                    True,
+                    NOTIFY_FILTER,
+                    ctypes.byref(bytes_returned),
+                    None,
+                    None,
+                )
+                if not ok:
+                    break
+
+                nbytes = bytes_returned.value
+                relevant = True
+                if nbytes > 0:
+                    changed_paths = _parse_file_notify_paths(buf.raw, nbytes)
+                    relevant = False
+                    for rp in changed_paths:
+                        rp_low = rp.replace("/", "\\").lower()
+                        if app_folder_prefix and not rp_low.startswith(app_folder_prefix):
+                            continue
+                        base = os.path.basename(rp_low)
+                        if base in ("app.asar", "language_server.exe", "resources", "bin"):
+                            relevant = True
+                            break
+
+                if not relevant or os.path.isfile(PAUSED_FILE):
+                    continue
+
+                # 等待更新器完成文件替换与句柄释放（最多重试 5 次）
+                for _ in range(5):
+                    time.sleep(0.8)
+                    try:
+                        if os.path.isfile(asar_path) and os.path.isfile(ls_path):
+                            if is_fast_state_valid(asar_path, ls_path):
+                                break
+                            s1 = (os.stat(asar_path).st_size, os.stat(ls_path).st_size)
+                            time.sleep(0.6)
+                            s2 = (os.stat(asar_path).st_size, os.stat(ls_path).st_size)
+                            if s1 == s2:
+                                run_auto_heal_once(asar_path, ls_path, brand_mode=brand_mode, quiet=quiet)
+                                break
+                    except PermissionError:
+                        continue
+                    except Exception:
+                        break
+        finally:
+            CloseHandle(h_dir)
+            time.sleep(2.0)
+
+
+def start_background_watcher(install_dir: str):
+    import subprocess
+
+    if is_watcher_running():
+        return
+    if os.path.isfile(STOP_WATCH_FILE):
+        try:
+            os.remove(STOP_WATCH_FILE)
+        except OSError:
+            pass
+
+    script_path = os.path.abspath(__file__)
+    py_exe = sys.executable
+    pyw_exe = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+    runner = pyw_exe if os.path.isfile(pyw_exe) else py_exe
+
+    # 优先通过 WMI Win32_Process 启动，确保脱离父终端会话独立后台常驻，且无需创建定时计划任务
+    cmd_line = f'"{runner}" "{script_path}" --watch --quiet --install-dir "{install_dir}"'
+    wmi_res = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{cmd_line}'}} | Out-Null",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if wmi_res.returncode == 0:
+        for _ in range(15):
+            time.sleep(0.15)
+            if is_watcher_running():
+                return
+
+    creationflags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        subprocess.Popen(
+            [runner, script_path, "--watch", "--quiet", "--install-dir", install_dir],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+        )
+    except Exception:
+        pass
+
+
 def enable_universal_auto_heal(install_dir: str) -> bool:
-    """配置 Windows 计划任务与登录自启项，在客户端更新后自动重打补丁"""
+    """开启基于内核文件事件唤醒的自动恢复（移除所有定时轮询计划任务，仅保留登录自启与事件监听）"""
+    import subprocess
+
     script_path = os.path.abspath(__file__)
     py_exe = sys.executable
     pyw_exe = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
     runner = pyw_exe if os.path.isfile(pyw_exe) else py_exe
 
     task_name = "AntigravityZhAutoHeal"
-    tr_cmd = f'"{runner}" "{script_path}" --auto-heal --quiet --install-dir "{install_dir}"'
-    import subprocess
+    tr_watch_cmd = f'"{runner}" "{script_path}" --watch --quiet --install-dir "{install_dir}"'
 
-    task_ok = False
-    res = subprocess.run(
-        ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", task_name, "/TR", tr_cmd],
-        capture_output=True,
-        text=True,
-    )
-    if res.returncode == 0:
-        task_ok = True
-        log_msg(f"[自动恢复] 已注册 Windows 登录计划任务: {task_name}")
-    else:
-        res_hourly = subprocess.run(
-            ["schtasks", "/Create", "/F", "/SC", "HOURLY", "/MO", "1", "/TN", task_name, "/TR", tr_cmd],
-            capture_output=True,
-            text=True,
-        )
-        if res_hourly.returncode == 0:
-            task_ok = True
-            log_msg(f"[自动恢复] 无管理员权限，已注册每小时检查计划任务: {task_name}")
-        else:
-            err = res_hourly.stderr.strip() or res.stderr.strip()
-            log_msg(f"[提示] 计划任务注册失败: {err}")
+    # 清理之前遗留的任何定时（每分钟/每小时）计划任务，不再周期性创建进程
+    subprocess.run(["schtasks", "/Delete", "/F", "/TN", task_name], capture_output=True, text=True)
+
+    # 重启旧监听进程以切换到最新版本
+    send_stop_to_watcher()
+    import socket
+
+    for _ in range(35):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        in_use = s.connect_ex(("127.0.0.1", WATCH_LOCK_PORT)) == 0
+        s.close()
+        if not in_use:
+            break
+        time.sleep(0.2)
 
     reg_ok = False
     try:
@@ -610,20 +894,27 @@ def enable_universal_auto_heal(install_dir: str) -> bool:
 
         run_key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key_path, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, task_name, 0, winreg.REG_SZ, tr_cmd)
+            winreg.SetValueEx(key, task_name, 0, winreg.REG_SZ, tr_watch_cmd)
         reg_ok = True
-        log_msg(f"[自动恢复] 已写入当前用户登录自启注册表项 (HKCU\\...\\Run\\{task_name})")
+        log_msg(f"[自动恢复] 已配置登录自启项 (HKCU\\...\\Run\\{task_name})，并已清理定时轮询计划任务")
     except Exception as e:
         log_msg(f"[提示] 登录自启注册表项写入失败: {e}")
 
-    return task_ok or reg_ok
+    start_background_watcher(install_dir)
+    if is_watcher_running():
+        log_msg("[自动恢复] 内核文件事件监听已就绪（零轮询休眠，检测到文件更新时自动唤醒）")
+    else:
+        log_msg("[自动恢复] 已触发后台文件事件监听启动")
+    return reg_ok
 
 
 def disable_universal_auto_heal() -> bool:
     import subprocess
+
+    send_stop_to_watcher()
     task_name = "AntigravityZhAutoHeal"
     subprocess.run(["schtasks", "/Delete", "/F", "/TN", task_name], capture_output=True, text=True)
-    log_msg(f"[自动恢复] 已移除 Windows 计划任务: {task_name}")
+    log_msg("[自动恢复] 已停止后台文件监听并清理计划任务")
     try:
         import winreg
 
@@ -645,7 +936,8 @@ def main():
     parser.add_argument("--brand-title", default="english", choices=["english", "chinese", "hidden"], help="左上角品牌名显示模式")
     parser.add_argument("--apply", action="store_true", help="写入界面汉化与中文标题补丁")
     parser.add_argument("--auto-heal", action="store_true", help="检查补丁状态，若被客户端更新覆盖则自动重新写入")
-    parser.add_argument("--enable-auto-heal", action="store_true", help="开启更新后自动恢复计划任务")
+    parser.add_argument("--watch", action="store_true", help="后台常驻监听文件更新并自动恢复汉化")
+    parser.add_argument("--enable-auto-heal", action="store_true", help="开启更新后自动恢复计划任务与后台监听")
     parser.add_argument("--disable-auto-heal", action="store_true", help="关闭更新后自动恢复计划任务")
     parser.add_argument("--restore", action="store_true", help="从备份恢复官方原版文件")
     parser.add_argument("--status", action="store_true", help="检查当前补丁状态")
@@ -658,6 +950,7 @@ def main():
     ls_path = os.path.join(resources_dir, "bin", "language_server.exe")
 
     if args.enable_auto_heal:
+        clear_paused_flag()
         patch_asar(asar_path, brand_mode=args.brand_title, quiet=args.quiet)
         patch_language_server(ls_path, quiet=args.quiet)
         save_patch_state(asar_path, ls_path)
@@ -671,32 +964,34 @@ def main():
     if args.status:
         asar_ok = is_asar_patched(asar_path)
         ls_ok = is_ls_patched(ls_path)
+        watcher_ok = is_watcher_running()
+        paused = os.path.isfile(PAUSED_FILE)
         print(f"安装目录: {install_dir}")
         print(f"界面汉化 (app.asar): {'已生效' if asar_ok else '未生效'}")
         print(f"中文标题 (language_server.exe): {'已生效' if ls_ok else '未生效'}")
+        if watcher_ok:
+            w_state = "运行中（已暂停，因执行过还原）" if paused else "运行中（Win32 内核文件事件休眠监听）"
+        else:
+            w_state = "未开启"
+        print(f"自动恢复监听: {w_state}")
         sys.exit(0 if (asar_ok and ls_ok) else 1)
 
     if args.restore:
         restore_official(install_dir, quiet=args.quiet)
         sys.exit(0)
 
+    if args.watch:
+        watch_and_auto_heal(asar_path, ls_path, brand_mode=args.brand_title, quiet=args.quiet)
+        sys.exit(0)
+
     if args.auto_heal:
-        if is_fast_state_valid(asar_path, ls_path):
-            sys.exit(0)
-        asar_ok = is_asar_patched(asar_path)
-        ls_ok = is_ls_patched(ls_path)
-        if asar_ok and ls_ok:
-            save_patch_state(asar_path, ls_path)
-            sys.exit(0)
-        log_msg("[自动恢复] 检测到客户端更新或补丁缺失，正在重新写入补丁...", quiet=args.quiet)
-        if not asar_ok:
-            patch_asar(asar_path, brand_mode=args.brand_title, quiet=args.quiet)
-        if not ls_ok:
-            patch_language_server(ls_path, quiet=args.quiet)
-        save_patch_state(asar_path, ls_path)
+        run_auto_heal_once(asar_path, ls_path, brand_mode=args.brand_title, quiet=args.quiet)
+        if not os.path.isfile(PAUSED_FILE) and not os.path.isfile(STOP_WATCH_FILE):
+            start_background_watcher(install_dir)
         sys.exit(0)
 
     # 默认或 --apply
+    clear_paused_flag()
     patch_asar(asar_path, brand_mode=args.brand_title, quiet=args.quiet)
     patch_language_server(ls_path, quiet=args.quiet)
     save_patch_state(asar_path, ls_path)
